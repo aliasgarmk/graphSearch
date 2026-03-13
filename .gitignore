@@ -1,0 +1,28 @@
+# Maven build output
+target/
+
+# IDE — IntelliJ IDEA
+.idea/
+*.iml
+*.iws
+*.ipr
+
+# IDE — VS Code
+.vscode/
+
+# IDE — Eclipse
+.classpath
+.project
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Application config with secrets — keep template, ignore local overrides
+# (comment this out if you version-control application.properties)
+# src/main/resources/application.properties
+
+# Log files
+*.log
+logs/
