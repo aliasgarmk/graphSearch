@@ -124,6 +124,34 @@
     }
     .snippet em { color: #9aa3af; font-style: normal; }
 
+    /* ---- Suggestions ---- */
+    #suggestions {
+      margin-bottom: 20px;
+      min-height: 0;
+    }
+    .suggestions-label {
+      font-size: 12px;
+      color: #888;
+      margin-bottom: 8px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      background: #e8f0fe;
+      color: #1a73e8;
+      border: 1px solid #c5d8fb;
+      border-radius: 20px;
+      padding: 5px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+    .chip:hover { background: #d0e2fb; border-color: #1a73e8; }
+
     /* ---- Empty / loading states ---- */
     .msg {
       text-align: center;
@@ -147,6 +175,7 @@
   </div>
 
   <div id="status"></div>
+  <div id="suggestions"></div>
   <div id="results"></div>
 </main>
 
@@ -169,18 +198,26 @@
   /* ------------------------------------------------------------------ */
   /* Search                                                               */
   /* ------------------------------------------------------------------ */
-  const input   = document.getElementById('q');
-  const status  = document.getElementById('status');
-  const results = document.getElementById('results');
+  const input       = document.getElementById('q');
+  const status      = document.getElementById('status');
+  const suggestBox  = document.getElementById('suggestions');
+  const results     = document.getElementById('results');
 
   input.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+
+  function appendSearch(word) {
+    const current = input.value.trim();
+    input.value = current ? current + ' ' + word : word;
+    doSearch();
+  }
 
   async function doSearch() {
     const q = input.value.trim();
     if (!q) return;
 
-    status.textContent = 'Searching…';
-    results.innerHTML  = '';
+    status.textContent   = 'Searching…';
+    results.innerHTML    = '';
+    suggestBox.innerHTML = '';
 
     try {
       const res  = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
@@ -193,18 +230,29 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Render results                                                        */
+  /* Render results + suggestions                                         */
   /* ------------------------------------------------------------------ */
   function render(data, query) {
-    if (!data.length) {
+    // Suggestions (shown even when no results)
+    if (data.suggestions && data.suggestions.length) {
+      suggestBox.innerHTML = `
+        <div class="suggestions-label">Related searches</div>
+        <div class="chips">
+          ${data.suggestions.map(s =>
+            `<span class="chip" onclick="appendSearch('${esc(s)}')">${esc(s)}</span>`
+          ).join('')}
+        </div>`;
+    }
+
+    if (!data.results || !data.results.length) {
       status.textContent = '';
       results.innerHTML  = '<div class="msg">No documents found for this word.</div>';
       return;
     }
 
-    status.textContent = `${data.length} document${data.length > 1 ? 's' : ''} found  ·  sorted by frequency`;
+    status.textContent = `${data.results.length} document${data.results.length > 1 ? 's' : ''} found  ·  sorted by frequency`;
 
-    results.innerHTML = data.map(r => {
+    results.innerHTML = data.results.map(r => {
       const snippetHtml = r.snippet
         ? highlight(esc(r.snippet), query)
         : '<em>No preview available.</em>';

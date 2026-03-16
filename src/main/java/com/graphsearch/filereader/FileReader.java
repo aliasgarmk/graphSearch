@@ -36,6 +36,16 @@ public interface FileReader {
     List<String> readWords(Path fileRef) throws IOException;
 
     /**
+     * Reads a single file and returns its raw lines in document order.
+     * Preserves original casing and punctuation — callers extract words themselves.
+     *
+     * @param fileRef file reference returned by {@link #getFiles}
+     * @return ordered list of raw lines
+     * @throws IOException if the file cannot be read
+     */
+    List<String> readLines(Path fileRef) throws IOException;
+
+    /**
      * Reads all words from every file under {@code sourceLocation} in file order.
      * Convenience method for the first-pass word collection phase.
      *

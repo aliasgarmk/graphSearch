@@ -34,11 +34,7 @@ public class WebServer {
         // ---- Search endpoint ------------------------------------------------
         app.get("/api/search", ctx -> {
             String query = ctx.queryParam("q");
-            if (query == null || query.isBlank()) {
-                ctx.json(java.util.List.of());
-                return;
-            }
-            ctx.json(searchService.search(query));
+            ctx.json(searchService.search(query == null ? "" : query));
         });
 
         // ---- Document view endpoint -----------------------------------------

@@ -10,6 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 /**
  * Reads {@code schema.sql} from the classpath and executes each DDL statement.
@@ -31,10 +33,15 @@ public class SchemaInitializer {
         try (Connection conn = dataSource.getConnection();
              Statement  stmt = conn.createStatement()) {
 
-            // Split on statement boundaries (semicolons) and execute each one
+            // Split on statement boundaries (semicolons) and execute each one.
+            // Strip comment lines from each chunk before the empty-check so that
+            // a leading comment does not cause a real statement to be skipped.
             for (String statement : sql.split(";")) {
-                String trimmed = statement.strip();
-                if (!trimmed.isEmpty() && !trimmed.startsWith("--")) {
+                String trimmed = Arrays.stream(statement.split("\n"))
+                        .filter(line -> !line.stripLeading().startsWith("--"))
+                        .collect(Collectors.joining("\n"))
+                        .strip();
+                if (!trimmed.isEmpty()) {
                     stmt.execute(trimmed);
                 }
             }

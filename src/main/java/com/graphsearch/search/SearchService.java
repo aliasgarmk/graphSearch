@@ -10,9 +10,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Core search logic for Phase 3.
@@ -36,14 +39,12 @@ public class SearchService {
 
     private static final Logger log = LoggerFactory.getLogger(SearchService.class);
 
-    private final DataSource      dataSource;
-    private final WordCleaner     wordCleaner;
-    private final SnippetExtractor snippetExtractor;
+    private final DataSource  dataSource;
+    private final WordCleaner wordCleaner;
 
     public SearchService(DataSource dataSource) throws SQLException {
-        this.dataSource       = dataSource;
-        this.wordCleaner      = buildWordCleaner(dataSource);
-        this.snippetExtractor = new SnippetExtractor();
+        this.dataSource  = dataSource;
+        this.wordCleaner = buildWordCleaner(dataSource);
         log.info("SearchService initialised.");
     }
 
@@ -53,23 +54,38 @@ public class SearchService {
 
     /**
      * Searches for documents containing {@code query}, sorted by descending frequency.
+     * Also returns suggested related queries derived from the highest-weight graph edges
+     * connected to the matched node.
      */
-    public List<SearchResult> search(String query) throws SQLException {
-        if (query == null || query.isBlank()) return List.of();
+    public SearchResponse search(String query) throws SQLException {
+        if (query == null || query.isBlank()) return new SearchResponse(List.of(), List.of());
 
-        String rawQuery = query.strip().toLowerCase();
-        String stem     = wordCleaner.clean(rawQuery);
-        log.info("Search: query='{}' stem='{}'", rawQuery, stem);
+        // Split into individual words and stem each one
+        List<String> words = Arrays.stream(query.strip().toLowerCase().split("\\s+"))
+                .distinct().toList();
+        List<String> stems = words.stream()
+                .map(wordCleaner::clean).distinct().toList();
 
-        List<SearchResult> results = queryDatabase(stem);
-        log.info("Found {} result(s) for stem '{}'", results.size(), stem);
+        words.forEach(w -> {
+            String s = wordCleaner.clean(w);
+            if (!s.equals(w)) log.warn("'{}' was stemmed to '{}'", w, s);
+        });
+        log.info("Search: words={} stems={}", words, stems);
 
-        // Attach snippets — use the original raw query to highlight in the file
-        return results.stream()
-                .map(r -> new SearchResult(
-                        r.documentId(), r.filename(), r.filepath(), r.frequency(),
-                        snippetExtractor.extract(r.filepath(), rawQuery)))
-                .toList();
+        try (Connection conn = dataSource.getConnection()) {
+            List<SearchResult> results = queryDatabase(conn, stems).stream()
+                    .map(r -> ensureSnippetContains(r, words))
+                    .toList();
+            log.info("Found {} result(s)", results.size());
+
+            // Suggestions are based on the last word — the most recently appended term
+            String lastStem = stems.get(stems.size() - 1);
+            Integer nodeId  = findNodeId(conn, lastStem);
+            List<String> suggestions = nodeId != null ? getSuggestions(conn, nodeId) : List.of();
+            log.info("Suggestions for last term '{}': {}", lastStem, suggestions);
+
+            return new SearchResponse(results, suggestions);
+        }
     }
 
     /**
@@ -85,23 +101,53 @@ public class SearchService {
     // Private helpers
     // =========================================================================
 
-    private List<SearchResult> queryDatabase(String stem) throws SQLException {
-        final String sql = """
-                SELECT d.id       AS doc_id,
-                       d.filename,
-                       d.filepath,
-                       wo.frequency
-                FROM   word_occurrence wo
-                JOIN   graph_node n  ON wo.node_id     = n.id
-                JOIN   document   d  ON wo.document_id = d.id
-                WHERE  n.word = ?
-                ORDER  BY wo.frequency DESC
-                """;
+    private Integer findNodeId(Connection conn, String stem) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id FROM graph_node WHERE word = ?")) {
+            ps.setString(1, stem);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt("id") : null;
+            }
+        }
+    }
+
+    /**
+     * Single-word path: exact stem match.
+     * Multi-word path: AND-search — only documents containing ALL stems are returned,
+     * frequencies summed across all matched nodes, sorted by total descending.
+     */
+    private List<SearchResult> queryDatabase(Connection conn, List<String> stems) throws SQLException {
+        final String sql;
+        if (stems.size() == 1) {
+            sql = """
+                    SELECT d.id AS doc_id, d.filename, d.filepath,
+                           wo.frequency,
+                           wo.snippet
+                    FROM   word_occurrence wo
+                    JOIN   graph_node n ON wo.node_id     = n.id
+                    JOIN   document   d ON wo.document_id = d.id
+                    WHERE  n.word = ?
+                    ORDER  BY wo.frequency DESC
+                    """;
+        } else {
+            String placeholders = stems.stream().map(s -> "?").collect(Collectors.joining(", "));
+            sql = """
+                    SELECT d.id AS doc_id, d.filename, d.filepath,
+                           SUM(wo.frequency) AS frequency,
+                           MAX(wo.snippet)   AS snippet
+                    FROM   word_occurrence wo
+                    JOIN   graph_node n ON wo.node_id     = n.id
+                    JOIN   document   d ON wo.document_id = d.id
+                    WHERE  n.word IN (%s)
+                    GROUP  BY d.id, d.filename, d.filepath
+                    HAVING COUNT(DISTINCT n.id) = %d
+                    ORDER  BY frequency DESC
+                    """.formatted(placeholders, stems.size());
+        }
 
         List<SearchResult> results = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, stem);
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < stems.size(); i++) ps.setString(i + 1, stems.get(i));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     results.add(new SearchResult(
@@ -109,12 +155,91 @@ public class SearchService {
                             rs.getString("filename"),
                             rs.getString("filepath"),
                             rs.getInt("frequency"),
-                            ""   // snippet filled in by caller
+                            rs.getString("snippet")
                     ));
                 }
             }
         }
         return results;
+    }
+
+    /**
+     * Returns up to 5 suggested search terms based on graph edge weights.
+     * Finds the top co-occurring neighbor nodes (both inbound and outbound edges),
+     * then picks the shortest original word from {@code word_map} for each — shortest
+     * is used as a proxy for the cleanest surface form.
+     */
+    private List<String> getSuggestions(Connection conn, int nodeId) throws SQLException {
+        // Step 1: top 5 neighbor nodes by combined edge weight (both directions)
+        final String neighborSql = """
+                SELECT nid, SUM(weight) AS total_weight
+                FROM (
+                    SELECT to_node_id   AS nid, weight FROM graph_edge WHERE from_node_id = ?
+                    UNION ALL
+                    SELECT from_node_id AS nid, weight FROM graph_edge WHERE to_node_id   = ?
+                ) e
+                GROUP BY nid
+                ORDER BY total_weight DESC
+                LIMIT 5
+                """;
+
+        List<Integer> neighborIds = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(neighborSql)) {
+            ps.setInt(1, nodeId);
+            ps.setInt(2, nodeId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) neighborIds.add(rs.getInt("nid"));
+            }
+        }
+
+        if (neighborIds.isEmpty()) return List.of();
+
+        // Step 2: for each neighbor, pick the shortest original word as the suggestion
+        List<String> suggestions = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT original_word FROM word_map WHERE node_id = ? ORDER BY LENGTH(original_word) LIMIT 1")) {
+            for (int nid : neighborIds) {
+                ps.setInt(1, nid);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) suggestions.add(rs.getString("original_word"));
+                }
+            }
+        }
+        return suggestions;
+    }
+
+    /**
+     * Returns the result unchanged if its snippet already contains any of the query words.
+     * Otherwise scans the file lazily for the first matching word and builds a fresh snippet.
+     */
+    private SearchResult ensureSnippetContains(SearchResult result, List<String> queryWords) {
+        String snippet      = result.snippet();
+        String lowerSnippet = snippet != null ? snippet.toLowerCase() : "";
+        if (queryWords.stream().anyMatch(lowerSnippet::contains)) {
+            return result;
+        }
+        // Fallback: scan the file lazily for the first query word that has a match
+        for (String word : queryWords) {
+            String fresh = extractFromFile(result.filepath(), word);
+            if (!fresh.isEmpty()) {
+                return new SearchResult(result.documentId(), result.filename(),
+                        result.filepath(), result.frequency(), fresh);
+            }
+        }
+        return result;
+    }
+
+    private String extractFromFile(String filepath, String query) {
+        try (Stream<String> lines = Files.lines(Path.of(filepath))) {
+            return lines
+                    .filter(line -> line.toLowerCase().contains(query))
+                    .findFirst()
+                    .map(line -> SnippetExtractor.extractFromLine(line, query))
+                    .orElse("");
+        } catch (IOException e) {
+            log.warn("Could not read file for fallback snippet: {}", filepath, e);
+            return "";
+        }
     }
 
     private String fetchFilepath(int documentId) throws SQLException {

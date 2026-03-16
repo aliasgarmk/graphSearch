@@ -42,14 +42,18 @@ CREATE TABLE IF NOT EXISTS document (
     CONSTRAINT uq_document_path UNIQUE (filepath)
 );
 
--- Per-document stem frequency (drives search result ranking)
+-- Per-document stem frequency and pre-computed snippet (drives search result ranking)
 CREATE TABLE IF NOT EXISTS word_occurrence (
     id          SERIAL PRIMARY KEY,
     node_id     INTEGER NOT NULL REFERENCES graph_node (id) ON DELETE CASCADE,
     document_id INTEGER NOT NULL REFERENCES document   (id) ON DELETE CASCADE,
     frequency   INTEGER NOT NULL DEFAULT 1,
+    snippet     TEXT,
     CONSTRAINT uq_word_doc UNIQUE (node_id, document_id)
 );
+
+-- Schema migrations (idempotent — safe to run on existing databases)
+ALTER TABLE word_occurrence ADD COLUMN IF NOT EXISTS snippet TEXT;
 
 -- Indexes for common access patterns
 CREATE INDEX IF NOT EXISTS idx_graph_edge_from    ON graph_edge     (from_node_id);

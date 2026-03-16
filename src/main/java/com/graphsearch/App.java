@@ -76,7 +76,7 @@ public class App {
 
             long persistStart = System.currentTimeMillis();
             new GraphRepository(dbConfig.getDataSource(), dbConfig.getBatchSize())
-                    .save(graph, result.detection(), result.fileWordCounts());
+                    .save(graph, result.detection(), result.fileWordCounts(), result.fileSnippets());
             log.info("Persistence time: {} ms", System.currentTimeMillis() - persistStart);
 
             // ---- Phase 3: Start web server (keeps JVM alive via Jetty threads) ----

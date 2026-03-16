@@ -50,7 +50,8 @@ public class GraphRepository {
 
     public void save(WordGraph graph,
                      PrefixPostfixDetector.DetectionResult affixes,
-                     Map<Path, Map<String, Integer>> fileWordCounts) throws SQLException {
+                     Map<Path, Map<String, Integer>> fileWordCounts,
+                     Map<Path, Map<String, String>>  fileSnippets) throws SQLException {
 
         log.info("Persisting to DB — nodes={}, edges={}, wordMap={}, prefixes={}, postfixes={}, files={}",
                 graph.nodeCount(), graph.edgeCount(), graph.wordMapSize(),
@@ -67,7 +68,7 @@ public class GraphRepository {
                 insertAffixes(conn, affixes.prefixes(), affixes.postfixes());
 
                 Map<Path, Integer>   documentIdMap = insertDocuments(conn, fileWordCounts.keySet());
-                insertWordOccurrences(conn, fileWordCounts, graph.getWordMap(), nodeIdMap, documentIdMap);
+                insertWordOccurrences(conn, fileWordCounts, fileSnippets, graph.getWordMap(), nodeIdMap, documentIdMap);
 
                 conn.commit();
                 log.info("Persistence complete.");
@@ -221,40 +222,47 @@ public class GraphRepository {
 
     /**
      * Aggregates original-word counts up to stem-node counts per document, then
-     * batch-inserts one row per (node, document) pair.
+     * batch-inserts one row per (node, document) pair including the pre-computed snippet.
      */
     private void insertWordOccurrences(Connection conn,
                                        Map<Path, Map<String, Integer>> fileWordCounts,
+                                       Map<Path, Map<String, String>>  fileSnippets,
                                        Map<String, GraphNode>          wordMap,
                                        Map<String, Integer>            nodeIdMap,
                                        Map<Path, Integer>              documentIdMap)
             throws SQLException {
 
         try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO word_occurrence(node_id, document_id, frequency) VALUES(?,?,?) " +
+                "INSERT INTO word_occurrence(node_id, document_id, frequency, snippet) VALUES(?,?,?,?) " +
                 "ON CONFLICT DO NOTHING")) {
             int count = 0;
             for (Map.Entry<Path, Map<String, Integer>> fileEntry : fileWordCounts.entrySet()) {
-                Integer docId = documentIdMap.get(fileEntry.getKey());
+                Path    file  = fileEntry.getKey();
+                Integer docId = documentIdMap.get(file);
                 if (docId == null) {
-                    log.warn("No document ID for file: {}", fileEntry.getKey());
+                    log.warn("No document ID for file: {}", file);
                     continue;
                 }
 
-                // Aggregate: originalWord count → stem node count
-                Map<Integer, Integer> stemCounts = new HashMap<>();
+                Map<String, String> snippets = fileSnippets.getOrDefault(file, Map.of());
+
+                // Aggregate: originalWord count → stem node count; pick first snippet per stem
+                Map<Integer, Integer> stemCounts   = new HashMap<>();
+                Map<Integer, String>  stemSnippets = new HashMap<>();
                 for (Map.Entry<String, Integer> wc : fileEntry.getValue().entrySet()) {
                     GraphNode node   = wordMap.get(wc.getKey());
                     if (node == null) continue;
                     Integer   nodeId = nodeIdMap.get(node.getWord());
                     if (nodeId == null) continue;
                     stemCounts.merge(nodeId, wc.getValue(), Integer::sum);
+                    stemSnippets.putIfAbsent(nodeId, snippets.getOrDefault(node.getWord(), ""));
                 }
 
                 for (Map.Entry<Integer, Integer> sc : stemCounts.entrySet()) {
                     ps.setInt(1, sc.getKey());
                     ps.setInt(2, docId);
                     ps.setInt(3, sc.getValue());
+                    ps.setString(4, stemSnippets.getOrDefault(sc.getKey(), ""));
                     ps.addBatch();
                     if (++count % batchSize == 0) ps.executeBatch();
                 }

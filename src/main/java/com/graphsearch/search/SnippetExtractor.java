@@ -1,50 +1,32 @@
 package com.graphsearch.search;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.List;
-
 /**
- * Extracts a short text snippet from a file around the first occurrence of a search word.
+ * Extracts a short text snippet from a single line around the first occurrence of a search word.
  *
- * <p>Strategy: scan lines until one contains the search word (case-insensitive),
- * then return up to {@code CONTEXT_BEFORE} characters before and {@code CONTEXT_AFTER}
- * characters after the match within that line.
+ * <p>Snippets are computed once at index time (inside {@link com.graphsearch.graph.GraphBuilder})
+ * and stored in the {@code word_occurrence} table, so no file I/O is required at search time.
  */
 public class SnippetExtractor {
-
-    private static final Logger log = LoggerFactory.getLogger(SnippetExtractor.class);
 
     private static final int CONTEXT_BEFORE = 60;
     private static final int CONTEXT_AFTER  = 140;
 
+    private SnippetExtractor() {}
+
     /**
-     * Returns a context snippet from {@code filePath} around the first occurrence of
-     * {@code searchWord}, or an empty string if not found or the file is unreadable.
+     * Returns a context snippet from {@code line} around the first occurrence of
+     * {@code word} (case-insensitive), or an empty string if the word is not found.
      */
-    public String extract(String filePath, String searchWord) {
-        try {
-            List<String> lines = Files.readAllLines(Path.of(filePath));
-            String lower = searchWord.toLowerCase();
+    public static String extractFromLine(String line, String word) {
+        String lowerLine = line.toLowerCase();
+        String lowerWord = word.toLowerCase();
+        int idx = lowerLine.indexOf(lowerWord);
+        if (idx < 0) return "";
 
-            for (String line : lines) {
-                int idx = line.toLowerCase().indexOf(lower);
-                if (idx < 0) continue;
-
-                int start = Math.max(0, idx - CONTEXT_BEFORE);
-                int end   = Math.min(line.length(), idx + searchWord.length() + CONTEXT_AFTER);
-
-                String prefix  = start > 0 ? "…" : "";
-                String suffix  = end < line.length() ? "…" : "";
-                return prefix + line.substring(start, end).strip() + suffix;
-            }
-        } catch (IOException e) {
-            log.warn("Could not read file for snippet: {}", filePath, e);
-        }
-        return "";
+        int    start  = Math.max(0, idx - CONTEXT_BEFORE);
+        int    end    = Math.min(line.length(), idx + word.length() + CONTEXT_AFTER);
+        String prefix = start > 0 ? "…" : "";
+        String suffix = end < line.length() ? "…" : "";
+        return prefix + line.substring(start, end).strip() + suffix;
     }
 }

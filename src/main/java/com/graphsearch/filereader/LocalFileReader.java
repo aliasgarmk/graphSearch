@@ -56,6 +56,13 @@ public class LocalFileReader implements FileReader {
     }
 
     /**
+     * Reads a single file and returns its raw lines in document order.
+     */
+    public List<String> readLines(Path filePath) throws IOException {
+        return Files.readAllLines(filePath);
+    }
+
+    /**
      * Reads all words from all files in the directory, in file order.
      * Used for the first pass (prefix/postfix frequency analysis).
      */

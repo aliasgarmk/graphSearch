@@ -3,6 +3,7 @@ package com.graphsearch.graph;
 import com.graphsearch.filereader.FileReader;
 import com.graphsearch.processing.PrefixPostfixDetector;
 import com.graphsearch.processing.WordCleaner;
+import com.graphsearch.search.SnippetExtractor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,6 +18,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Orchestrates the two-pass graph construction pipeline using a thread pool.
@@ -33,7 +36,8 @@ import java.util.concurrent.Future;
  */
 public class GraphBuilder {
 
-    private static final Logger log = LoggerFactory.getLogger(GraphBuilder.class);
+    private static final Logger  log          = LoggerFactory.getLogger(GraphBuilder.class);
+    private static final Pattern WORD_PATTERN = Pattern.compile("[a-zA-Z]+");
 
     private final FileReader            fileReader;
     private final PrefixPostfixDetector detector;
@@ -61,10 +65,14 @@ public class GraphBuilder {
     public record BuildResult(
             WordGraph graph,
             PrefixPostfixDetector.DetectionResult detection,
-            Map<Path, Map<String, Integer>> fileWordCounts) {}
+            Map<Path, Map<String, Integer>> fileWordCounts,
+            Map<Path, Map<String, String>>  fileSnippets) {}
 
     /** Per-file result returned by {@link #processFile}. */
-    private record FileOccurrences(Path file, Map<String, Integer> wordCounts) {}
+    private record FileOccurrences(
+            Path                 file,
+            Map<String, Integer> wordCounts,
+            Map<String, String>  snippets) {}
 
     // -------------------------------------------------------------------------
 
@@ -82,17 +90,19 @@ public class GraphBuilder {
         PrefixPostfixDetector.DetectionResult detection = detector.detect(allWords);
         WordCleaner cleaner = new WordCleaner(detection.prefixes(), detection.postfixes());
 
-        // Pass 2 — parallel graph construction + per-file word counts
+        // Pass 2 — parallel graph construction + per-file word counts + snippets
         log.info("[Pass 2] Building graph from {} file(s) in parallel...", files.size());
         WordGraph graph = new WordGraph();
-        Map<Path, Map<String, Integer>> fileWordCounts = buildGraphInParallel(files, graph, cleaner);
+        Map<Path, Map<String, Integer>> fileWordCounts = new LinkedHashMap<>();
+        Map<Path, Map<String, String>>  fileSnippets   = new LinkedHashMap<>();
+        buildGraphInParallel(files, graph, cleaner, fileWordCounts, fileSnippets);
 
         log.info("[Pass 2] Graph built — nodes={}, edges={}, wordMapEntries={}",
                 String.format("%,d", graph.nodeCount()),
                 String.format("%,d", graph.edgeCount()),
                 String.format("%,d", graph.wordMapSize()));
 
-        return new BuildResult(graph, detection, fileWordCounts);
+        return new BuildResult(graph, detection, fileWordCounts, fileSnippets);
     }
 
     // -------------------------------------------------------------------------
@@ -119,13 +129,13 @@ public class GraphBuilder {
     }
 
     /**
-     * Processes each file on its own thread, mutating the shared graph and returning
-     * per-file word frequency maps.
-     *
-     * @return Map of file path → (original word → count in that file)
+     * Processes each file on its own thread, mutating the shared graph and populating
+     * the provided word-count and snippet maps (both keyed by file path).
      */
-    private Map<Path, Map<String, Integer>> buildGraphInParallel(
-            List<Path> files, WordGraph graph, WordCleaner cleaner)
+    private void buildGraphInParallel(
+            List<Path> files, WordGraph graph, WordCleaner cleaner,
+            Map<Path, Map<String, Integer>> fileWordCounts,
+            Map<Path, Map<String, String>>  fileSnippets)
             throws InterruptedException, ExecutionException {
 
         ExecutorService executor = Executors.newFixedThreadPool(threadCount);
@@ -135,44 +145,52 @@ public class GraphBuilder {
             futures.add(executor.submit(() -> processFile(file, graph, cleaner)));
         }
 
-        // LinkedHashMap preserves file order
-        Map<Path, Map<String, Integer>> fileWordCounts = new LinkedHashMap<>();
         for (Future<FileOccurrences> future : futures) {
             FileOccurrences fo = future.get();
             fileWordCounts.put(fo.file(), fo.wordCounts());
+            fileSnippets.put(fo.file(), fo.snippets());
         }
 
         executor.shutdown();
-        return fileWordCounts;
     }
 
     /**
-     * Processes one file sequentially (preserves bigram order within the file),
-     * mutates the shared graph, and returns per-word occurrence counts for this file.
+     * Processes one file line-by-line (preserves bigram order within the file),
+     * mutates the shared graph, records per-word occurrence counts, and captures
+     * the first snippet per stem for later storage in {@code word_occurrence}.
      */
     private FileOccurrences processFile(Path file, WordGraph graph, WordCleaner cleaner) {
         try {
-            List<String> words = fileReader.readWords(file);
+            List<String> lines      = fileReader.readLines(file);
             Map<String, Integer> wordCounts = new HashMap<>();
+            Map<String, String>  snippets   = new HashMap<>();
             GraphNode prevNode = null;
+            int totalWords = 0;
 
-            for (String word : words) {
-                String    stem = cleaner.clean(word);
-                GraphNode node = graph.getOrAddNode(stem);
+            for (String line : lines) {
+                Matcher m = WORD_PATTERN.matcher(line);
+                while (m.find()) {
+                    String    word = m.group().toLowerCase();
+                    String    stem = cleaner.clean(word);
+                    GraphNode node = graph.getOrAddNode(stem);
 
-                graph.registerOriginalWord(word, node);
+                    graph.registerOriginalWord(word, node);
 
-                if (prevNode != null) {
-                    graph.addOrIncrementEdge(prevNode, node);
+                    if (prevNode != null) {
+                        graph.addOrIncrementEdge(prevNode, node);
+                    }
+                    prevNode = node;
+
+                    wordCounts.merge(word, 1, Integer::sum);
+                    // Capture snippet on first encounter of this stem in this file
+                    snippets.computeIfAbsent(stem, k -> SnippetExtractor.extractFromLine(line, word));
+                    totalWords++;
                 }
-                prevNode = node;
-
-                wordCounts.merge(word, 1, Integer::sum);
             }
 
             log.debug("Processed {} — {} total words, {} unique",
-                    file.getFileName(), words.size(), wordCounts.size());
-            return new FileOccurrences(file, wordCounts);
+                    file.getFileName(), totalWords, wordCounts.size());
+            return new FileOccurrences(file, wordCounts, snippets);
         } catch (IOException e) {
             log.error("Failed to process file {}", file.getFileName(), e);
             throw new RuntimeException(e);
